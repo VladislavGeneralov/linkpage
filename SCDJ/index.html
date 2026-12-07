@@ -1305,6 +1305,36 @@
   // client_id goes along only if the user set one; otherwise the proxy picks
   // its own. 400 (an older proxy that requires client_id) or 401 (key
   // rejected) -> one retry with DEFAULT_CLIENT_ID.
+  // HLS VOD -> one ArrayBuffer: init segment (EXT-X-MAP) + all media segments
+  // in order, so decodeAudioData gets a whole fragmented MP4 (or mp3) file.
+  // Segments come 6 at a time to stay gentle on the CDN and the phone.
+  function fetchHlsWhole(m3u8Url){
+    function bin(u){ return fetch(u).then(function(r){ if (!r.ok) throw new Error("HTTP " + r.status); return r.arrayBuffer(); }); }
+    return fetch(m3u8Url).then(function(r){ if (!r.ok) throw new Error("HTTP " + r.status); return r.text(); }).then(function(text){
+      var urls = [];
+      text.split(/\r?\n/).forEach(function(line){
+        line = line.trim();
+        var map = /^#EXT-X-MAP:.*URI="([^"]+)"/.exec(line);
+        if (map) urls.push(new URL(map[1], m3u8Url).href);
+        else if (line && line[0] !== "#") urls.push(new URL(line, m3u8Url).href);
+      });
+      if (!urls.length) throw new Error("Empty HLS playlist");
+      var parts = new Array(urls.length), next = 0;
+      function worker(){
+        if (next >= urls.length) return Promise.resolve();
+        var i = next++;
+        return bin(urls[i]).then(function(b){ parts[i] = b; return worker(); });
+      }
+      var pool = [];
+      for (var k = 0; k < Math.min(6, urls.length); k++) pool.push(worker());
+      return Promise.all(pool).then(function(){
+        var total = 0; parts.forEach(function(p){ total += p.byteLength; });
+        var out = new Uint8Array(total), off = 0;
+        parts.forEach(function(p){ out.set(new Uint8Array(p), off); off += p.byteLength; });
+        return out.buffer;
+      });
+    });
+  }
   function proxyFetch(path, params){
     function attempt(cid){
       var all = Object.assign({}, params);
@@ -2246,15 +2276,19 @@
           if (myGen !== loadGen) return null;
           if (track.kind !== "track") throw new Error("Unsupported link (not a track)");
           var transcodings = (track.media && track.media.transcodings) || [];
+          // SoundCloud dropped progressive mp3 (Dec 2026: only HLS AAC in fMP4 left).
           var t = transcodings.find(function(x){ return x.format && x.format.protocol === "progressive"; })
+               || transcodings.find(function(x){ return x.format && x.format.protocol === "hls" && /^audio\/mp4/.test(x.format.mime_type); })
                || transcodings.find(function(x){ return x.format && x.format.protocol === "hls"; });
           if (!t) throw new Error("No available stream");
-          var streamPromise = proxyFetch("/api/media", { url: t.url });
+          var streamPromise = proxyFetch("/api/media", { url: t.url }).then(function(m){
+            return { url: m.url, hls: t.format.protocol === "hls" };
+          });
           var wavePromise = track.waveform_url
             ? fetch(track.waveform_url).then(function(r){ return r.ok ? r.json() : null; }).catch(function(){ return null; })
             : Promise.resolve(null);
           return Promise.all([streamPromise, wavePromise]).then(function(results){
-            return { track: track, streamUrl: results[0].url, waveform: results[1] };
+            return { track: track, streamUrl: results[0].url, hls: results[0].hls, waveform: results[1] };
           });
         })
         .then(function(res){
@@ -2266,8 +2300,7 @@
           setStatus("LOADING...", "");
           closeLoadModal();
           els.waveLoading.classList.add("show");
-          return fetch(res.streamUrl)
-            .then(function(r){ return r.arrayBuffer(); })
+          return (res.hls ? fetchHlsWhole(res.streamUrl) : fetch(res.streamUrl).then(function(r){ return r.arrayBuffer(); }))
             .then(function(buf){ resumeCtx(); return audioCtx.decodeAudioData(buf); })
             .then(function(buffer){ return { track: res.track, waveform: res.waveform, buffer: buffer }; });
         })
