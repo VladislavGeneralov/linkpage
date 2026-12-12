@@ -1542,6 +1542,7 @@ const loopRec = {
   btn: document.getElementById("loopRecBtn"),
   led: document.getElementById("loopRecLed"),
   timeEl: document.getElementById("loopRecTime"),
+  limitEl: document.getElementById("loopRecLimit"),
   node: null,
   chunks: [],
   state: "idle", // idle | starting | recording | saving
@@ -1561,13 +1562,30 @@ function setLoopRecUI(state) {
   loopRec.led.classList.toggle("busy", state === "starting" || state === "saving");
   loopRec.btn.textContent = state === "recording" ? "Stop" : state === "idle" ? "Rec" : "...";
   loopRec.btn.disabled = state === "starting" || state === "saving";
-  if (state === "idle") loopRec.timeEl.textContent = `00:00 / ${formatClock(LOOP_REC_MAX_SEC)}`;
+  if (state === "idle") showLoopRecTime(0);
+}
+
+// With the autolimit off there is no max to show (the take lives in RAM,
+// about 11.5 MB a minute, until Stop).
+function showLoopRecTime(elapsed) {
+  loopRec.timeEl.textContent = loopRec.limitEl.checked
+    ? `${formatClock(elapsed)} / ${formatClock(LOOP_REC_MAX_SEC)}`
+    : formatClock(elapsed);
+}
+
+// Also re-run when the switch is flipped mid-recording. Switched back on
+// after the 8 minutes are already over = stop and save right away.
+function armLoopRecLimit() {
+  clearTimeout(loopRec.maxTimer);
+  if (loopRec.state !== "recording" || !loopRec.limitEl.checked) return;
+  const left = LOOP_REC_MAX_SEC * 1000 - (performance.now() - loopRec.startedAt);
+  loopRec.maxTimer = setTimeout(stopLoopRec, Math.max(0, left));
 }
 
 function updateLoopRecTime() {
   if (loopRec.state !== "recording") return;
-  const elapsed = Math.min(LOOP_REC_MAX_SEC, (performance.now() - loopRec.startedAt) / 1000);
-  loopRec.timeEl.textContent = `${formatClock(elapsed)} / ${formatClock(LOOP_REC_MAX_SEC)}`;
+  const elapsed = (performance.now() - loopRec.startedAt) / 1000;
+  showLoopRecTime(loopRec.limitEl.checked ? Math.min(LOOP_REC_MAX_SEC, elapsed) : elapsed);
 }
 
 async function startLoopRec() {
@@ -1602,7 +1620,7 @@ async function startLoopRec() {
     loopRec.startedAt = performance.now();
     loopRec.node.port.postMessage("start");
     setLoopRecUI("recording");
-    loopRec.maxTimer = setTimeout(stopLoopRec, LOOP_REC_MAX_SEC * 1000);
+    armLoopRecLimit();
   } catch (err) {
     console.error("Loop recorder failed to start:", err);
     setLoopRecUI("idle");
@@ -1661,6 +1679,11 @@ function finishLoopRec() {
 loopRec.btn.addEventListener("click", () => {
   if (loopRec.state === "idle") startLoopRec();
   else if (loopRec.state === "recording") stopLoopRec();
+});
+
+loopRec.limitEl.addEventListener("change", () => {
+  armLoopRecLimit();
+  if (loopRec.state === "idle") showLoopRecTime(0);
 });
 
 setLoopRecUI("idle");
