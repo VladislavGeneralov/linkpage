@@ -130,7 +130,9 @@ function makeKnob(el, opts) {
 
   return {
     get: () => value,
-    set: (v) => setValue(v, false)
+    set: (v) => setValue(v, false),
+    // 7-bit MIDI value -> the knob's full range, applied like a hand turn.
+    midi: (v7) => setValue(min + (v7 / 127) * (max - min))
   };
 }
 
@@ -279,7 +281,9 @@ class Player {
       this.els.shuffle.classList.toggle("active", this.shuffleEnabled);
     };
 
-    makeKnob(this.els.reverseProbabilityKnob, {
+    this.knobs = {};
+
+    this.knobs.reverse = makeKnob(this.els.reverseProbabilityKnob, {
       min: 0,
       max: 1,
       value: this.reverseProbability,
@@ -289,7 +293,7 @@ class Player {
       }
     });
 
-    makeKnob(this.els.pitchKnob, {
+    this.knobs.pitch = makeKnob(this.els.pitchKnob, {
       min: -12,
       max: 12,
       value: 0,
@@ -463,6 +467,27 @@ class Player {
     };
 
     return source;
+  }
+
+  // -------------------------
+  // TOGGLES (MIDI): the switch position is the state, not a "press"
+  // -------------------------
+  async setRecording(on) {
+    this.recWanted = on;
+    if (!on) return this.stopRecording();
+    if (this.recStarting || this.mediaRecorder?.state === "recording" || this.els.recStop.disabled) return;
+    this.recStarting = true;
+    try {
+      await this.els.recStop.onclick();
+    } finally {
+      this.recStarting = false;
+    }
+    if (!this.recWanted) this.stopRecording(); // switched off while the mic was still opening
+  }
+
+  setShuffle(on) {
+    this.shuffleEnabled = on;
+    this.els.shuffle.classList.toggle("active", on);
   }
 
   // -------------------------
@@ -1059,6 +1084,42 @@ for (let i = 0; i < PLAYER_COUNT; i++) {
   const node = template.content.firstElementChild.cloneNode(true);
   container.appendChild(node);
   players.push(new Player(node, i));
+}
+
+// -------------------------
+// MIDI: the MIDISYSTEM control surface (Control Change only)
+// -------------------------
+// CC 101-106: players 1-3, a PITCH and a REV (reverse probability) knob
+// each. CC 51-58 (toggles, 0/127): two per player, REC then SHUFFLE, all
+// four players. Silently does nothing without Web MIDI or without permission.
+const MIDI_KNOB_MAP = {
+  101: [0, "pitch"], 102: [0, "reverse"],
+  103: [1, "pitch"], 104: [1, "reverse"],
+  105: [2, "pitch"], 106: [2, "reverse"]
+};
+
+function onMidiMessage(e) {
+  const [status, cc, value] = e.data;
+  if ((status & 0xf0) !== 0xb0) return;
+  if (cc >= 51 && cc <= 58) {
+    const p = players[(cc - 51) >> 1];
+    if ((cc - 51) % 2 === 0) p.setRecording(value >= 64).catch(console.error);
+    else p.setShuffle(value >= 64);
+    return;
+  }
+  if (!MIDI_KNOB_MAP[cc]) return;
+  const [player, knob] = MIDI_KNOB_MAP[cc];
+  // 7 bits have no exact middle: snap 63/64 on PITCH to 0 semitones
+  if (knob === "pitch" && (value === 63 || value === 64)) players[player].knobs.pitch.midi(63.5);
+  else players[player].knobs[knob].midi(value);
+}
+
+if (navigator.requestMIDIAccess) {
+  navigator.requestMIDIAccess().then((access) => {
+    const attach = () => access.inputs.forEach((input) => (input.onmidimessage = onMidiMessage));
+    attach();
+    access.onstatechange = attach; // replugged controller is picked up again
+  }).catch(() => {});
 }
 
 // -------------------------
